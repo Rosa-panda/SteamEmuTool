@@ -1,14 +1,53 @@
 import os
 import shutil
 import platform
+import struct
+import subprocess
 import winreg
 import re
 import tempfile
 import urllib.request
-import webbrowser
 import threading
 import customtkinter as ctk
 from tkinter import messagebox
+
+# 锚定到脚本所在目录，避免从其他位置启动时找不到补丁文件夹
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+GOLDBERG_DLL_DIR = os.path.join(BASE_DIR, "goldberg_dll")
+
+# gbe_fork（原版 Goldberg 的社区接续维护版）最新 Release 的 Windows 核心包。
+# releases/latest/download 是 GitHub 的永久"最新版"直链，不会像 CI job 那样过期。
+UPDATE_PACKAGE_URL = "https://github.com/Detanup01/gbe_fork/releases/latest/download/emu-win-release.7z"
+
+
+def is_steamstub_wrapped(exe_path):
+    """检测 exe 是否被 SteamStub（Steam DRM 壳）包裹。
+
+    特征：壳会在 PE 里额外添加一个名为 .bind 的节（原版程序不会有）。
+    带壳的 exe 在游戏代码运行之前就会检查"是否从 Steam 客户端启动"，
+    不满足就直接拉起 Steam 并退出——替换 steam_api.dll 对其完全无效。
+    """
+    try:
+        with open(exe_path, 'rb') as f:
+            dos = f.read(64)
+            if len(dos) < 64 or dos[:2] != b'MZ':
+                return False
+            e_lfanew = struct.unpack('<I', dos[60:64])[0]
+            f.seek(e_lfanew)
+            if f.read(4) != b'PE\x00\x00':
+                return False
+            coff = f.read(20)
+            num_sections = struct.unpack('<H', coff[2:4])[0]
+            opt_size = struct.unpack('<H', coff[16:18])[0]
+            sec_off = e_lfanew + 24 + opt_size
+            for i in range(num_sections):
+                f.seek(sec_off + i * 40)
+                name = f.read(8).rstrip(b'\x00').decode('ascii', 'ignore')
+                if name == '.bind':
+                    return True
+        return False
+    except Exception:
+        return False
 
 # 设置外观模式为系统默认（通常为深色模式以增加极客感）
 ctk.set_appearance_mode("System")  
@@ -118,7 +157,10 @@ class SteamEmuApp(ctk.CTk):
         self.cleanup_legacy_folders()
 
     def log(self, message):
-        """向日志框追加日志"""
+        """向日志框追加日志（后台线程调用会自动切回主线程执行，Tkinter 不是线程安全的）"""
+        self.after(0, lambda m=message: self._append_log(m))
+
+    def _append_log(self, message):
         self.log_textbox.configure(state="normal")
         self.log_textbox.insert("end", message + "\n")
         self.log_textbox.see("end")
@@ -126,16 +168,26 @@ class SteamEmuApp(ctk.CTk):
         self.update_idletasks()
 
     def check_environment(self):
-        """检查必要的源文件是否存在"""
-        dll_dir = "goldberg_dll"
-        if not os.path.exists(dll_dir):
-            self.log(f"[警告] 当前目录未找到 '{dll_dir}' 文件夹！部署可能会失败。")
+        """检查补丁源 DLL 是否齐全（32 位与 64 位都必须存在）"""
+        if not os.path.isdir(GOLDBERG_DLL_DIR):
+            self.log(f"[警告] 未找到 '{GOLDBERG_DLL_DIR}' 文件夹！部署将会失败。")
+            return
+        has_x86 = os.path.isfile(os.path.join(GOLDBERG_DLL_DIR, "steam_api.dll"))
+        has_x64 = os.path.isfile(os.path.join(GOLDBERG_DLL_DIR, "steam_api64.dll"))
+        if has_x86 and has_x64:
+            self.log("[就绪] 32/64 位补丁核心 (steam_api.dll / steam_api64.dll) 均已就位。")
         else:
-            self.log(f"[就绪] 找到 '{dll_dir}' 基础补丁文件夹。")
+            missing = []
+            if not has_x86:
+                missing.append("steam_api.dll (32位)")
+            if not has_x64:
+                missing.append("steam_api64.dll (64位)")
+            self.log(f"[警告] goldberg_dll 缺少: {'、'.join(missing)}，对应架构的游戏将无法部署！")
+            self.log("-> 请点击右上角「⬇️ 检查官方核心更新」自动补齐。")
 
     def cleanup_legacy_folders(self):
-        """干掉老版本遗留在当前目录的所有 output_xxx 文件夹"""
-        current_dir = os.getcwd()
+        """干掉老版本遗留在工具目录的所有 output_xxx 文件夹"""
+        current_dir = BASE_DIR
         cleanedCount = 0
         for item in os.listdir(current_dir):
             if item.startswith("output_") and os.path.isdir(item):
@@ -265,9 +317,32 @@ class SteamEmuApp(ctk.CTk):
         """部署到游戏目录"""
         self.log(f"[部署] 正在往游戏内深水区植入文件...")
         found_target = False
+        deployed_any = False
+        settings_roots = []
         api_dll = "steam_api.dll"
         api64_dll = "steam_api64.dll"
-        
+
+        # 预检：找 dll 所在目录里的 exe，识别 SteamStub (Steam DRM) 加壳
+        dll_roots = []
+        for root, dirs, files in os.walk(game_dir):
+            for file in files:
+                if file.lower() in (api_dll, api64_dll) and root not in dll_roots:
+                    dll_roots.append(root)
+        wrapped_exes = []
+        for root in dll_roots:
+            try:
+                for file in os.listdir(root):
+                    if file.lower().endswith('.exe') and is_steamstub_wrapped(os.path.join(root, file)):
+                        wrapped_exes.append(os.path.join(root, file))
+            except Exception:
+                pass
+        if wrapped_exes:
+            self.log("🚫 [壳检测] 检测到 SteamStub（Steam DRM）加壳的可执行文件，替换 steam_api.dll 对其无效：")
+            for p in wrapped_exes:
+                self.log(f"   -> {os.path.relpath(p, game_dir)}")
+            self.log("   带壳游戏必须经 Steam 客户端启动，本次部署已取消（未对游戏做任何改动）。")
+            return False
+
         for root, dirs, files in os.walk(game_dir):
             for file in files:
                 lower_file = file.lower()
@@ -275,37 +350,51 @@ class SteamEmuApp(ctk.CTk):
                     found_target = True
                     target_path = os.path.join(root, file)
                     bak_path = target_path + ".bak"
-                    
+                    source_dll = os.path.join(output_dir, lower_file)
+
+                    # 没有对应架构的补丁源时直接跳过：不备份、不覆盖，保持原样
+                    if not os.path.exists(source_dll):
+                        self.log(f"  [缺失] 补丁源里没有 {lower_file}，跳过 {os.path.relpath(target_path, game_dir)}")
+                        continue
+
+                    # 备份失败就不动正版文件，避免出现"已备份但没替换"的半吊子状态
                     if not os.path.exists(bak_path):
                         try:
                             shutil.copy2(target_path, bak_path)
                             self.log(f"  [安全备份] {file} -> {file}.bak")
                         except Exception as e:
-                            pass
-                    
-                    source_dll = os.path.join(output_dir, lower_file)
-                    if os.path.exists(source_dll):
-                        try:
-                            shutil.copy2(source_dll, target_path)
-                            self.log(f"  [完成覆盖] {os.path.relpath(target_path, game_dir)}")
-                        except Exception as e:
-                            self.log(f"  [覆盖失败] 面板报错可能文件被占用: {e}")
-                            
-                    steam_settings_src = os.path.join(output_dir, "steam_settings")
-                    steam_settings_dst = os.path.join(root, "steam_settings")
+                            self.log(f"  [备份失败] {file}: {e}，已跳过该文件")
+                            continue
+
                     try:
-                        if os.path.exists(steam_settings_dst):
-                            shutil.rmtree(steam_settings_dst)
-                        shutil.copytree(steam_settings_src, steam_settings_dst)
+                        shutil.copy2(source_dll, target_path)
+                        self.log(f"  [完成覆盖] {os.path.relpath(target_path, game_dir)}")
+                        deployed_any = True
                     except Exception as e:
-                        pass
+                        self.log(f"  [覆盖失败] 面板报错可能文件被占用: {e}")
+
+                    if root not in settings_roots:
+                        settings_roots.append(root)
+
+        # steam_settings 只在每个命中的目录各放一份，不再随 dll 数量重复复制
+        steam_settings_src = os.path.join(output_dir, "steam_settings")
+        for root in settings_roots:
+            steam_settings_dst = os.path.join(root, "steam_settings")
+            try:
+                if os.path.exists(steam_settings_dst):
+                    shutil.rmtree(steam_settings_dst)
+                shutil.copytree(steam_settings_src, steam_settings_dst)
+            except Exception as e:
+                self.log(f"  [配置写入失败] {root}: {e}")
 
         if not found_target:
             self.log("  [未找到动态库] 游戏目录内没有检测到 steam_api.dll / steam_api64.dll，需注意该游戏是否采用第三方特殊保护。")
             return False
-        else:
-            self.log("  ✅ 无痕自动部署已完成！请直接启动验证。")
-            return True
+        if not deployed_any:
+            self.log("  [中止] 没有任何文件被实际替换，请检查 goldberg_dll 里的 DLL 是否齐全。")
+            return False
+        self.log("  ✅ 无痕自动部署已完成！请直接启动验证。")
+        return True
             
     def check_game_protection(self, appid, game_dir):
         """
@@ -317,7 +406,6 @@ class SteamEmuApp(ctk.CTk):
         self.log(f"[联网检测] 正在查询游戏 {appid} 的官方页面 DRM 特征...")
         self.update()
         try:
-            import urllib.request
             url = f"https://store.steampowered.com/app/{appid}/"
             req = urllib.request.Request(url, headers={
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
@@ -361,12 +449,13 @@ class SteamEmuApp(ctk.CTk):
         self.log("-" * 40)
         self.log(f"[执行] 开始组装，AppID: {appid}")
 
-        dll_dir = "goldberg_dll"
+        dll_dir = GOLDBERG_DLL_DIR
         # 【重大更新】: 直接在操作系统的 Temp（内存临时缓存区）中创建，生成后完全不污染你的代码包和桌面！
         output_dir = tempfile.mkdtemp(prefix=f"SteamEmu_{appid}_")
 
         try:
-            settings_dir = os.path.join(output_dir, "steam_settings", "settings")
+            # Goldberg/gbe_fork 读取的路径是 steam_settings/steam_appid.txt（直接放在 steam_settings 下）
+            settings_dir = os.path.join(output_dir, "steam_settings")
             os.makedirs(settings_dir)
 
             api_dll = os.path.join(dll_dir, "steam_api.dll")
@@ -458,44 +547,56 @@ class SteamEmuApp(ctk.CTk):
     # ============================
     def check_update(self):
         self.log("-" * 40)
-        self.log("[网络] 正在实时侦测并拉取官方 Goldberg 底层核心 DLL，请稍后...")
+        self.log("[网络] 正在从 gbe_fork（Goldberg 社区接续维护版）最新 Release 拉取核心 DLL，请稍后...")
         self.update_btn.configure(state="disabled", text="拉取中...")
         threading.Thread(target=self._update_task_async, daemon=True).start()
 
     def _update_task_async(self):
+        work_dir = None
         try:
-            import ssl
-            context = ssl._create_unverified_context()
-            
-            # 直接提取 GitLab 服务器上最新那次构建结果里的原生 dll 文件链接
-            url_32 = "https://gitlab.com/Mr_Goldberg/goldberg_emulator/-/jobs/4247811310/artifacts/raw/steam_api.dll"
-            url_64 = "https://gitlab.com/Mr_Goldberg/goldberg_emulator/-/jobs/4247811310/artifacts/raw/steam_api64.dll"
-            
-            dll_dir = os.path.join(os.getcwd(), 'goldberg_dll')
-            if not os.path.exists(dll_dir):
-                os.makedirs(dll_dir)
-                
-            save_path_32 = os.path.join(dll_dir, "steam_api.dll")
-            save_path_64 = os.path.join(dll_dir, "steam_api64.dll")
-            
-            self.log(f"[指令] 执行强对流通道，只单独提取两个原生动态运行库...")
-            # 下载 32 位 DLL
-            req_32 = urllib.request.Request(url_32, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req_32, timeout=60, context=context) as response, open(save_path_32, 'wb') as out_file:
+            # 走系统默认 SSL 证书校验；Windows 上 urllib 会自动读取系统代理设置
+            work_dir = tempfile.mkdtemp(prefix="SteamEmu_update_")
+            package_path = os.path.join(work_dir, "emu-win-release.7z")
+
+            self.log(f"[下载] {UPDATE_PACKAGE_URL}")
+            req = urllib.request.Request(UPDATE_PACKAGE_URL, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=120) as response, open(package_path, 'wb') as out_file:
                 shutil.copyfileobj(response, out_file)
-                
-            # 下载 64 位 DLL
-            req_64 = urllib.request.Request(url_64, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req_64, timeout=60, context=context) as response, open(save_path_64, 'wb') as out_file:
-                shutil.copyfileobj(response, out_file)
-                
-            self.log(f"✅ [成功] 极简替换完成！只下载了那 2 个 dll 并已为您写入 goldberg_dll 文件夹。")
-            self.log(f"-> 没有任何垃圾文件、没有任何多余弹出窗口，享受你的离线研究吧。")
-            
+
+            # 校验：必须是体积合理且带 7z 魔数头的压缩包，防止拿到被网络设备拦截的错误页
+            package_size = os.path.getsize(package_path)
+            with open(package_path, 'rb') as f:
+                magic = f.read(6)
+            if package_size < 1024 * 1024 or magic != b'7z\xbc\xaf\x27\x1c':
+                raise RuntimeError(f"下载内容异常（{package_size} 字节），疑似被网络设备拦截")
+
+            # Windows 10 1803+ 自带的 tar.exe (bsdtar) 可以直接解压 7z，无需额外依赖
+            self.log("[解压] 正在提取 regular 版 32/64 位核心...")
+            result = subprocess.run(
+                ["tar", "-xf", package_path, "-C", work_dir],
+                capture_output=True, timeout=120
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f"tar 解压失败: {result.stderr.decode(errors='ignore').strip()}")
+
+            src_x86 = os.path.join(work_dir, "release", "regular", "x86", "steam_api.dll")
+            src_x64 = os.path.join(work_dir, "release", "regular", "x64", "steam_api64.dll")
+            if not (os.path.isfile(src_x86) and os.path.isfile(src_x64)):
+                raise RuntimeError("包内未找到 release/regular 下的 32/64 位 DLL，官方打包结构可能已变化")
+
+            os.makedirs(GOLDBERG_DLL_DIR, exist_ok=True)
+            shutil.copy2(src_x86, os.path.join(GOLDBERG_DLL_DIR, "steam_api.dll"))
+            shutil.copy2(src_x64, os.path.join(GOLDBERG_DLL_DIR, "steam_api64.dll"))
+
+            self.log("✅ [成功] 已更新 goldberg_dll/steam_api.dll (32位) 与 steam_api64.dll (64位)。")
+            self.log("-> 来源: github.com/Detanup01/gbe_fork，无垃圾文件、无多余弹窗。")
+
         except Exception as e:
-            self.log(f"[网络阻断] 侦测到环境握手异常，连直连通道都受阻 ({str(e)})")
-            self.log("-> 把加速器打开或者手动去搜寻对应版本吧！")
+            self.log(f"[网络阻断] 更新失败: {e}")
+            self.log("-> 请检查代理/网络后重试，或手动到 github.com/Detanup01/gbe_fork/releases 下载 emu-win-release.7z")
         finally:
+            if work_dir:
+                shutil.rmtree(work_dir, ignore_errors=True)
             self.after(0, lambda: self.update_btn.configure(state="normal", text="⬇️ 检查官方核心更新"))
 
 if __name__ == "__main__":
